@@ -1,0 +1,96 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Unzip project (root zip, any name like Project.zip / project.zip)
+        run: |
+          ZIP=$(find . -maxdepth 1 -iname 'project*.zip' | head -n 1)
+          if [ -z "$ZIP" ]; then echo "Project.zip root me nahi mili"; exit 1; fi
+          echo "Using $ZIP"
+          mkdir -p /tmp/src
+          unzip -q -o "$ZIP" -d /tmp/src
+          MAIN=$(find /tmp/src -type f -path '*/lib/main.dart' | head -n 1)
+          if [ -z "$MAIN" ]; then echo "zip me lib/main.dart nahi mila"; exit 1; fi
+          SRC=$(dirname "$(dirname "$MAIN")")
+          echo "SRC=$SRC" >> "$GITHUB_ENV"
+
+      - name: Create Flutter app shell
+        run: |
+          flutter create --org com.bitscan --project-name bitscan_flutter --platforms android /tmp/app
+          echo "APP=/tmp/app" >> "$GITHUB_ENV"
+
+      - name: Copy project files
+        run: |
+          rm -rf "$APP/lib"
+          cp -r "$SRC/lib" "$APP/lib"
+          mkdir -p "$APP/assets"
+          cp -r "$SRC/assets/." "$APP/assets/"
+          if [ -d "$SRC/android_extra/res" ]; then
+            cp -r "$SRC/android_extra/res/." "$APP/android/app/src/main/res/"
+          fi
+
+      - name: Dependencies, asset, permission, app name
+        working-directory: /tmp/app
+        run: |
+          # Pinned to the major versions the code was written against.
+          # (google_sign_in 7.x changed its API; newer google_fonts pulls in material_ui, which breaks TextTheme.)
+          flutter pub add "google_fonts:^6.2.1" "google_sign_in:^6.2.1" "shared_preferences:^2.2.3" "http:^1.2.1"
+          python3 - <<'PY'
+          import re
+          p = 'pubspec.yaml'
+          s = open(p).read()
+          if 'assets/images/logo.png' not in s:
+              s = s.replace('uses-material-design: true',
+                            'uses-material-design: true\n  assets:\n    - assets/images/logo.png', 1)
+          open(p, 'w').write(s)
+
+          m = 'android/app/src/main/AndroidManifest.xml'
+          s = open(m).read()
+          if 'android.permission.INTERNET' not in s:
+              s = s.replace('<application',
+                            '<uses-permission android:name="android.permission.INTERNET"/>\n    <application', 1)
+          s = re.sub(r'android:label="[^"]*"', 'android:label="BitScan"', s, count=1)
+          open(m, 'w').write(s)
+          PY
+          flutter pub get
+          flutter pub deps | grep -E "google_sign_in |google_fonts |material_ui" || true
+
+      - name: Disable Android lint (lint crashes on plugin code with JDK 17)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/no-lint.gradle <<'GRADLE'
+          allprojects {
+            tasks.configureEach { t ->
+              if (t.name.startsWith("lintVital") || t.name.startsWith("lintAnalyze") || t.name.startsWith("lintReport")) {
+                t.enabled = false
+              }
+            }
+          }
+          GRADLE
+
+      - name: Build APK
+        working-directory: /tmp/app
+        run: flutter build apk --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BitScan-APK
+          path: /tmp/app/build/app/outputs/flutter-apk/app-release.apk
